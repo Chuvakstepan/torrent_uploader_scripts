@@ -27,7 +27,7 @@
     'use strict';
 
     const VERSION = '2.52';
-    const DEBUG = true; // false — выключить подробные логи и плашку
+    const DEBUG = false; // false — выключить подробные логи и плашку
 
     const DEFAULT_SERVER_URL = 'http://192.168.1.133:8090';
     const LOCAL_POSTER_SCRIPT = 'http://192.168.1.133/postimg.php';
