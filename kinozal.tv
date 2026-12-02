@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Kinozal(.tv/.me) to Torrent Upload
 // @namespace    http://tampermonkey.net/
-// @version      2.51
-// @description  Заменяет текст на гиперссылку для отправки торрента или magnet-ссылки на локальный сервер
-// @author       Chuvakstepan, DeepSeek
+// @version      2.52
+// @description  Кнопка отправки торрента или magnet-ссылки на локальный сервер (с отладкой)
+// @author       Chuvakstepan
 // @match        https://kinozal.tv/details.php?id=*
 // @match        https://kinozal.me/details.php?id=*
 // @grant        GM_xmlhttpRequest
@@ -11,748 +11,567 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @connect       192.168.1.133
-// @connect       192.168.1.133:8090
-// @connect       192.168.1.1
-// @connect       10.*
-// @connect       172.16.*.*
-// @connect       localhost
-// @connect       127.0.0.1
-// @connect       dl.kinozal.tv
-// @connect       dl.kinozal.me
-// @connect       kinozal.tv
-// @connect       kinozal.me
-// @connect       i4.imageban.ru
-// @connect       i127.fastpic.org
-// @connect       fastpic.org
+// @connect      192.168.1.133
+// @connect      192.168.1.1
+// @connect      localhost
+// @connect      127.0.0.1
+// @connect      dl.kinozal.tv
+// @connect      dl.kinozal.me
+// @connect      kinozal.tv
+// @connect      kinozal.me
+// @connect      img2me.org
 // @run-at       document-end
 // ==/UserScript==
 
-(function() {
+(function () {
     'use strict';
 
-    console.log('=== Скрипт Kinozal Uploader v2.51 запущен ===');
+    const VERSION = '2.52';
+    const DEBUG = true; // false — выключить подробные логи и плашку
 
     const DEFAULT_SERVER_URL = 'http://192.168.1.133:8090';
     const LOCAL_POSTER_SCRIPT = 'http://192.168.1.133/postimg.php';
 
-    // Определяем текущий домен
-    function getCurrentDomain() {
-        const hostname = window.location.hostname;
-        if (hostname.includes('kinozal.tv')) return 'kinozal.tv';
-        if (hostname.includes('kinozal.me')) return 'kinozal.me';
-        return hostname;
+    // ---------- Отладка ----------
+    function dbg(...args) {
+        if (DEBUG) console.log('[KZ-DBG]', ...args);
     }
 
-    const CURRENT_DOMAIN = getCurrentDomain();
-    console.log(`🌐 Текущий домен: ${CURRENT_DOMAIN}`);
+    console.log(`=== Kinozal Uploader v${VERSION} запущен ===`, location.href);
 
-    // Функции для работы с настройками
+    // Плашка в правом нижнем углу: видно, что скрипт вообще работает.
+    // Клик по плашке — диагностика.
+    let badge = null;
+    function badgeSet(text, color) {
+        if (!DEBUG) return;
+        try {
+            if (!badge) {
+                badge = document.createElement('div');
+                badge.id = 'kz-debug-badge';
+                badge.style.cssText =
+                    'position:fixed;right:8px;bottom:8px;z-index:2147483647;' +
+                    'font:12px/1.3 monospace;padding:4px 8px;border-radius:4px;' +
+                    'color:#fff;background:#555;opacity:.9;cursor:pointer;max-width:380px;';
+                badge.title = 'Клик — показать диагностику';
+                badge.addEventListener('click', () => alert(diagnose().join('\n')));
+                (document.body || document.documentElement).appendChild(badge);
+            }
+            badge.textContent = `KZ v${VERSION}: ${text}`;
+            badge.style.background = color || '#555';
+        } catch (e) {
+            console.error('badge error', e);
+        }
+    }
+
+    function diagnose() {
+        const q = (s) => document.querySelectorAll(s).length;
+        const link = document.querySelector('a[href*="download.php"]');
+        const bar = document.querySelector('table.torrent-download-bar');
+        const lines = [
+            `Версия: ${VERSION}`,
+            `URL: ${location.href}`,
+            `readyState: ${document.readyState}`,
+            `hostname: ${location.hostname}`,
+            `td.nw: ${q('td.nw')}`,
+            `a[href*="download.php"]: ${q('a[href*="download.php"]')}`,
+            `td.nw a[href*="download.php"]: ${q('td.nw a[href*="download.php"]')}`,
+            `table.torrent-download-bar: ${q('table.torrent-download-bar')}`,
+            `a[onclick*="get_torm"]: ${q('a[onclick*="get_torm"]')}`,
+            `#torrent-upload-link-container: ${q('#torrent-upload-link-container')}`,
+            `href ссылки скачивания: ${link ? link.href : '(нет)'}`,
+            `HTML блока скачивания: ${bar ? bar.outerHTML.slice(0, 400) : '(нет)'}`
+        ];
+        lines.forEach((l) => console.log('[KZ-DIAG]', l));
+        return lines;
+    }
+
+    // ---------- Настройки ----------
     function getServerUrl() {
         return GM_getValue('server_url', DEFAULT_SERVER_URL);
     }
 
     function setServerUrl(url) {
         GM_setValue('server_url', url);
-        console.log('✅ Адрес сервера обновлен на:', url);
     }
 
-    // Добавляем пункт в меню Tampermonkey
-    GM_registerMenuCommand('⚙️ Настроить адрес сервера', function() {
-        const currentUrl = getServerUrl();
-        const newUrl = prompt('Введите адрес сервера (с портом):\nПример: http://192.168.1.133:8090', currentUrl);
+    GM_registerMenuCommand('⚙️ Настроить адрес сервера', function () {
+        const newUrl = prompt('Введите адрес сервера (с портом):\nПример: http://192.168.1.133:8090', getServerUrl());
         if (newUrl && newUrl.trim()) {
             let url = newUrl.trim();
-            if (!url.startsWith('http://') && !url.startsWith('https://')) {
-                url = 'http://' + url;
-            }
+            if (!/^https?:\/\//.test(url)) url = 'http://' + url;
             setServerUrl(url);
             alert('✅ Адрес сервера обновлен на: ' + url);
             location.reload();
         }
     });
 
-    // Функция для получения ID раздачи из URL
+    GM_registerMenuCommand('🐞 Диагностика страницы', function () {
+        alert(diagnose().join('\n'));
+    });
+
+    // ---------- Данные страницы ----------
+    function getCurrentDomain() {
+        const h = location.hostname;
+        if (h.includes('kinozal.tv')) return 'kinozal.tv';
+        if (h.includes('kinozal.me')) return 'kinozal.me';
+        return h;
+    }
+    const CURRENT_DOMAIN = getCurrentDomain();
+    dbg('Домен:', CURRENT_DOMAIN);
+
     function getTorrentId() {
-        const urlParams = new URLSearchParams(window.location.search);
-        return urlParams.get('id');
+        return new URLSearchParams(location.search).get('id');
     }
 
-    // Функция для получения заголовка раздачи
     function getTorrentTitle() {
-        const ogTitle = document.querySelector('meta[property="og:title"]');
-        if (ogTitle) {
-            const title = ogTitle.getAttribute('content');
-            if (title) {
-                console.log('✅ Title из og:title:', title);
-                return title;
-            }
-        }
+        const og = document.querySelector('meta[property="og:title"]');
+        if (og && og.getAttribute('content')) return og.getAttribute('content');
 
-        const productName = document.querySelector('[itemprop="name"]');
-        if (productName) {
-            const title = productName.getAttribute('content');
-            if (title) {
-                console.log('✅ Title из schema.org Product:', title);
-                return title;
-            }
-        }
+        const prod = document.querySelector('[itemprop="name"]');
+        if (prod && prod.getAttribute('content')) return prod.getAttribute('content');
 
-        const h1Title = document.querySelector('h1 a.r1, h1 a.r0');
-        if (h1Title) {
-            const title = h1Title.textContent.trim();
-            if (title) {
-                console.log('✅ Title из h1:', title);
-                return title;
-            }
-        }
+        const h1 = document.querySelector('h1 a.r1, h1 a.r0');
+        if (h1 && h1.textContent.trim()) return h1.textContent.trim();
 
-        const pageTitle = document.querySelector('title');
-        if (pageTitle) {
-            let title = pageTitle.textContent.trim();
-            title = title.replace(/:: Кинозал\.(ТВ|me)$/, '').trim();
-            if (title) {
-                console.log('✅ Title из title страницы:', title);
-                return title;
-            }
-        }
-
-        console.log('❌ Title не найден');
+        const t = document.querySelector('title');
+        if (t) return t.textContent.replace(/:: Кинозал\.[^:]*$/i, '').trim();
         return '';
     }
 
-    // Функция для получения URL постера
-    function getPosterUrl() {
-        const ogImage = document.querySelector('meta[property="og:image"]');
-        if (ogImage) {
-            let url = ogImage.getAttribute('content');
-            if (url) {
-                if (url.startsWith('/')) {
-                    url = `https://${CURRENT_DOMAIN}` + url;
-                    console.log('✅ Постер из og:image (относительный):', url);
-                    return url;
-                }
-                if (url.startsWith('http')) {
-                    console.log('✅ Постер из og:image (абсолютный):', url);
-                    return url;
-                }
-            }
-        }
+    function absUrl(u) {
+        if (!u) return '';
+        if (u.startsWith('//')) return location.protocol + u;
+        if (u.startsWith('/')) return `https://${CURRENT_DOMAIN}${u}`;
+        if (u.startsWith('http')) return u;
+        return '';
+    }
 
-        const menuImage = document.querySelector('.mn1_menu .p200');
-        if (menuImage) {
-            let src = menuImage.src;
-            if (src) {
-                if (src.startsWith('/')) {
-                    src = `https://${CURRENT_DOMAIN}` + src;
-                    console.log('✅ Постер из меню (относительный):', src);
-                    return src;
-                }
-                if (src.startsWith('http')) {
-                    console.log('✅ Постер из меню (абсолютный):', src);
-                    return src;
-                }
-            }
-        }
+    function getPosterUrl() {
+        const og = document.querySelector('meta[property="og:image"]');
+        let u = og && absUrl(og.getAttribute('content'));
+        if (u) return u;
+
+        const menuImg = document.querySelector('.mn1_menu .p200');
+        u = menuImg && absUrl(menuImg.getAttribute('src'));
+        if (u) return u;
 
         const posterImg = document.querySelector('img[src*="/i/poster/"]');
-        if (posterImg) {
-            let src = posterImg.src;
-            if (src) {
-                if (src.startsWith('/')) {
-                    src = `https://${CURRENT_DOMAIN}` + src;
-                    console.log('✅ Постер найден по пути /i/poster/:', src);
-                    return src;
-                }
-                if (src.startsWith('http')) {
-                    console.log('✅ Постер найден по пути /i/poster/ (абсолютный):', src);
-                    return src;
-                }
-            }
-        }
-
-        console.log('❌ Постер не найден');
-        return '';
+        u = posterImg && absUrl(posterImg.getAttribute('src'));
+        return u || '';
     }
 
-    // Функция для получения URL скачивания торрента
-    function getDownloadUrl() {
-        const downloadLink = document.querySelector(`a[href*="dl.${CURRENT_DOMAIN}/download.php"]`);
-        if (downloadLink) {
-            return downloadLink.href;
-        }
-        return null;
+    // Ссылка на скачивание: ищем любую ссылку на download.php?id=
+    function findDownloadLink() {
+        return (
+            document.querySelector('td.nw a[href*="download.php"]') ||
+            document.querySelector('table.torrent-download-bar a[href*="download.php"]') ||
+            document.querySelector('a[href*="download.php?id="]')
+        );
     }
 
-    // Функция для скачивания торрента через GM_xmlhttpRequest
+    // ---------- Сеть ----------
     function downloadTorrentGM(url) {
         return new Promise((resolve, reject) => {
-            console.log('📥 Скачивание торрента с URL:', url);
-
+            dbg('Скачивание торрента:', url);
             GM_xmlhttpRequest({
                 method: 'GET',
-                url: url,
+                url,
                 responseType: 'blob',
                 withCredentials: true,
                 headers: {
-                    'User-Agent': navigator.userAgent,
                     'Accept': 'application/x-bittorrent, application/octet-stream, */*',
-                    'Referer': window.location.href
+                    'Referer': location.href
                 },
-                onload: function(response) {
-                    console.log('📥 Ответ получен, статус:', response.status);
-                    if (response.status === 200) {
-                        console.log('📥 Торрент скачан, размер:', response.response.size, 'байт');
-                        resolve(response.response);
-                    } else {
+                onload: async function (response) {
+                    dbg('Ответ при скачивании: статус', response.status, 'finalUrl', response.finalUrl);
+                    if (response.status !== 200) {
                         reject(new Error(`HTTP ${response.status}: ${response.statusText}`));
+                        return;
                     }
+                    const blob = response.response;
+                    dbg('Размер:', blob.size, 'type:', blob.type);
+                    try {
+                        // .torrent (bencode) всегда начинается с 'd'
+                        const head = await blob.slice(0, 1).text();
+                        if (!blob.size || head !== 'd') {
+                            const preview = (await blob.slice(0, 300).text()).replace(/\s+/g, ' ');
+                            console.warn('[KZ-DBG] Это не .torrent. Начало ответа:', preview);
+                            reject(new Error('Вместо .torrent пришёл не торрент (см. консоль)'));
+                            return;
+                        }
+                    } catch (e) {
+                        dbg('Не удалось проверить заголовок blob:', e);
+                    }
+                    resolve(blob);
                 },
-                onerror: function(error) {
-                    console.error('❌ Ошибка при скачивании торрента:', error);
-                    reject(new Error('Ошибка сети при скачивании торрента'));
-                },
-                ontimeout: function() {
-                    reject(new Error('Таймаут при скачивании торрента'));
-                },
+                onerror: (e) => { console.error('Ошибка скачивания', e); reject(new Error('Ошибка сети при скачивании торрента')); },
+                ontimeout: () => reject(new Error('Таймаут при скачивании торрента')),
                 timeout: 30000
             });
         });
     }
 
-    // Функция: Загрузка постера на локальный сервер
     function uploadPosterToLocal(posterUrl) {
         return new Promise((resolve) => {
-            console.log('🖼️ Загрузка постера на локальный сервер:', posterUrl);
-
-            const encodedUrl = encodeURIComponent(posterUrl);
-            const requestUrl = LOCAL_POSTER_SCRIPT + '?url=' + encodedUrl;
-
-            console.log('🔄 Запрос к:', requestUrl);
-
+            const requestUrl = LOCAL_POSTER_SCRIPT + '?url=' + encodeURIComponent(posterUrl);
+            dbg('Постер, запрос к:', requestUrl);
             GM_xmlhttpRequest({
                 method: 'GET',
                 url: requestUrl,
-                onload: function(response) {
-                    console.log('📥 Ответ от postimg.php: статус', response.status);
-                    console.log('📥 Тело ответа:', response.responseText);
-
+                onload: function (response) {
+                    dbg('postimg.php:', response.status, response.responseText);
                     if (response.status === 200) {
                         try {
-                            const jsonResponse = JSON.parse(response.responseText);
-                            console.log('📥 Распарсенный ответ:', jsonResponse);
-
-                            if (jsonResponse.success && jsonResponse.url) {
-                                console.log('✅ Постер загружен локально:', jsonResponse.url);
-                                resolve(jsonResponse.url);
-                            } else if (jsonResponse.error) {
-                                console.warn('⚠️ Ошибка загрузки постера:', jsonResponse.error);
-                                resolve(posterUrl);
-                            } else {
-                                console.warn('⚠️ Неизвестный ответ, используем оригинальный постер');
-                                resolve(posterUrl);
-                            }
+                            const j = JSON.parse(response.responseText);
+                            if (j.success && j.url) return resolve(j.url);
                         } catch (e) {
-                            console.warn('⚠️ Ошибка парсинга JSON:', e.message);
-                            resolve(posterUrl);
+                            dbg('Ошибка JSON постера:', e.message);
                         }
-                    } else {
-                        console.warn('⚠️ Локальный сервер вернул статус ' + response.status + ', используем оригинальный постер');
-                        resolve(posterUrl);
                     }
-                },
-                onerror: function(error) {
-                    console.warn('⚠️ Ошибка соединения с локальным сервером, используем оригинальный постер:', error);
                     resolve(posterUrl);
                 },
-                ontimeout: function() {
-                    console.warn('⚠️ Таймаут соединения с локальным сервером, используем оригинальный постер');
-                    resolve(posterUrl);
-                },
+                onerror: () => { dbg('Ошибка соединения с postimg.php'); resolve(posterUrl); },
+                ontimeout: () => { dbg('Таймаут postimg.php'); resolve(posterUrl); },
                 timeout: 10000
             });
         });
     }
 
-    // Функция для отправки торрента на сервер
+    function handleServerResponse(response, resolve, reject) {
+        dbg('Ответ сервера:', response.status, response.responseText);
+        if (response.status === 200 || response.status === 201) {
+            try { resolve(JSON.parse(response.responseText)); }
+            catch (e) { resolve(response.responseText); }
+        } else {
+            reject(new Error(`HTTP ${response.status}: ${response.statusText}`));
+        }
+    }
+
     function uploadTorrent(blob, torrentName, title, posterUrl) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', blob, torrentName);
             formData.append('save', 'true');
-            if (title) {
-                formData.append('title', title);
-            }
-            if (posterUrl) {
-                formData.append('poster', posterUrl);
-            }
+            if (title) formData.append('title', title);
+            if (posterUrl) formData.append('poster', posterUrl);
 
-            console.log('📤 ОТПРАВКА ЗАПРОСА:');
-            console.log('📤 URL:', getServerUrl() + '/torrent/upload');
-            console.log('📤 Метод: POST');
-            console.log('📤 Параметры формы:');
-            console.log('  file:', torrentName, `(${blob.size} байт)`);
-            console.log('  save: true');
-            console.log('  title:', title || '(пусто)');
-            console.log('  poster:', posterUrl || '(пусто)');
+            dbg('POST', getServerUrl() + '/torrent/upload', { torrentName, size: blob.size, title, posterUrl });
 
             GM_xmlhttpRequest({
                 method: 'POST',
                 url: getServerUrl() + '/torrent/upload',
-                headers: {
-                    'Accept': 'application/json'
-                },
+                headers: { 'Accept': 'application/json' },
                 data: formData,
-                onload: function(response) {
-                    console.log('📥 ОТВЕТ СЕРВЕРА:');
-                    console.log('📥 Статус:', response.status);
-                    console.log('📥 Тело ответа:', response.responseText);
-
-                    if (response.status === 200 || response.status === 201) {
-                        try {
-                            const jsonResponse = JSON.parse(response.responseText);
-                            console.log('✅ Ответ сервера (JSON):', jsonResponse);
-                            resolve(jsonResponse);
-                        } catch (e) {
-                            console.log('✅ Ответ сервера (текст):', response.responseText);
-                            resolve(response.responseText);
-                        }
-                    } else {
-                        reject(new Error(`HTTP ${response.status}: ${response.statusText}`));
-                    }
-                },
-                onerror: function(error) {
-                    console.error('❌ Ошибка отправки на сервер:', error);
-                    reject(new Error('Ошибка сети при отправке на сервер'));
-                },
-                ontimeout: function() {
-                    reject(new Error('Таймаут при отправке на сервер'));
-                },
+                onload: (r) => handleServerResponse(r, resolve, reject),
+                onerror: (e) => { console.error('Ошибка отправки', e); reject(new Error('Ошибка сети при отправке на сервер')); },
+                ontimeout: () => reject(new Error('Таймаут при отправке на сервер')),
                 timeout: 30000
             });
         });
     }
 
-    // Функция для отправки magnet-ссылки на сервер
     function uploadMagnet(magnetLink, title, posterUrl) {
         return new Promise((resolve, reject) => {
-            const serverUrl = getServerUrl();
-
-            console.log('📤 ОТПРАВКА MAGNET-ССЫЛКИ:');
-            console.log('📤 URL:', serverUrl + '/torrents');
-
             const jsonData = {
-                'action': 'add',
-                'link': magnetLink,
-                'title': title || '',
-                'poster': posterUrl || '',
-                'save_to_db': true
+                action: 'add',
+                link: magnetLink,
+                title: title || '',
+                poster: posterUrl || '',
+                save_to_db: true
             };
-
-            console.log('📤 Данные:', jsonData);
+            dbg('POST', getServerUrl() + '/torrents', jsonData);
 
             GM_xmlhttpRequest({
                 method: 'POST',
-                url: serverUrl + '/torrents',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json'
-                },
+                url: getServerUrl() + '/torrents',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 data: JSON.stringify(jsonData),
-                onload: function(response) {
-                    console.log('📥 ОТВЕТ СЕРВЕРА:');
-                    console.log('📥 Статус:', response.status);
-                    console.log('📥 Тело ответа:', response.responseText);
-
-                    if (response.status === 200 || response.status === 201) {
-                        try {
-                            const jsonResponse = JSON.parse(response.responseText);
-                            console.log('✅ Ответ сервера (JSON):', jsonResponse);
-                            resolve(jsonResponse);
-                        } catch (e) {
-                            console.log('✅ Ответ сервера (текст):', response.responseText);
-                            resolve(response.responseText);
-                        }
-                    } else {
-                        reject(new Error(`HTTP ${response.status}: ${response.statusText}`));
-                    }
-                },
-                onerror: function(error) {
-                    console.error('❌ Ошибка отправки на сервер:', error);
-                    reject(new Error('Ошибка сети при отправке на сервер'));
-                },
-                ontimeout: function() {
-                    reject(new Error('Таймаут при отправке на сервер'));
-                },
+                onload: (r) => handleServerResponse(r, resolve, reject),
+                onerror: (e) => { console.error('Ошибка отправки', e); reject(new Error('Ошибка сети при отправке на сервер')); },
+                ontimeout: () => reject(new Error('Таймаут при отправке на сервер')),
                 timeout: 30000
             });
         });
     }
 
-    // Функция получения info_hash через "Список файлов" (резервный метод)
+    // Резервный метод: info_hash через «Список файлов»
     function getInfoHashFromFileList() {
         return new Promise((resolve, reject) => {
-            console.log('🔍 Резервный метод: получение info_hash через "Список файлов"...');
-
-            // Находим кнопку "Список файлов"
-            const fileListBtn = document.querySelector('a[onclick*="get_torm"][onclick*=",2,"]') ||
-                               Array.from(document.querySelectorAll('a')).find(a => a.textContent.includes('Список файлов'));
+            const fileListBtn =
+                document.querySelector('a[onclick*="get_torm"][onclick*=",2,"]') ||
+                Array.from(document.querySelectorAll('a')).find((a) => a.textContent.includes('Список файлов'));
 
             if (!fileListBtn) {
                 reject(new Error('Кнопка "Список файлов" не найдена'));
                 return;
             }
 
-            console.log('✅ Кнопка "Список файлов" найдена');
+            const readHash = () => {
+                const cd = document.getElementById('containerdata');
+                if (!cd) return null;
+                const m = (cd.textContent || '').match(/Инфо хеш:\s*([A-Fa-f0-9]{40})/i);
+                return m ? m[1].toUpperCase() : null;
+            };
 
-            // Создаем Promise для ожидания появления info_hash
-            const infoHashPromise = new Promise((resolveHash) => {
-                // Проверяем, не появился ли уже контейнер с информацией
-                const container = document.getElementById('container');
-                if (container && container.style.display !== 'none') {
-                    const containerData = document.getElementById('containerdata');
-                    if (containerData) {
-                        const text = containerData.textContent || containerData.innerText;
-                        const hashMatch = text.match(/Инфо хеш:\s*([A-Fa-f0-9]{40})/i);
-                        if (hashMatch && hashMatch[1]) {
-                            resolveHash(hashMatch[1].toUpperCase());
-                            return;
-                        }
-                    }
-                }
-
-                // Устанавливаем MutationObserver для отслеживания изменений
-                const observer = new MutationObserver(function(mutations) {
-                    for (const mutation of mutations) {
-                        const containerData = document.getElementById('containerdata');
-                        if (containerData) {
-                            const text = containerData.textContent || containerData.innerText;
-                            const hashMatch = text.match(/Инфо хеш:\s*([A-Fa-f0-9]{40})/i);
-                            if (hashMatch && hashMatch[1]) {
-                                console.log('✅ Найден info_hash в containerdata:', hashMatch[1]);
-                                observer.disconnect();
-                                resolveHash(hashMatch[1].toUpperCase());
-                                return;
-                            }
-                        }
-                    }
-                });
-
-                observer.observe(document.body, {
-                    childList: true,
-                    subtree: true
-                });
-
-                // Таймаут
-                setTimeout(() => {
+            const observer = new MutationObserver(() => {
+                const h = readHash();
+                if (h) {
                     observer.disconnect();
-                    resolveHash(null);
-                }, 10000);
-            });
-
-            // Эмулируем клик по кнопке
-            fileListBtn.click();
-            console.log('🔄 Клик по "Список файлов" выполнен, ожидаем info_hash...');
-
-            // Ждем появления info_hash
-            infoHashPromise.then(hash => {
-                if (hash) {
-                    resolve(hash);
-                } else {
-                    reject(new Error('Не удалось получить info_hash через "Список файлов"'));
+                    clearTimeout(timer);
+                    resolve(h);
                 }
             });
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+            const timer = setTimeout(() => {
+                observer.disconnect();
+                reject(new Error('Не удалось получить info_hash через "Список файлов"'));
+            }, 10000);
+
+            fileListBtn.click();
+            dbg('Клик по "Список файлов", ждём info_hash...');
         });
     }
 
-    // Основная функция
-    function replaceTextWithLink() {
-        console.log(`🔍 Поиск td с кнопкой скачивания на ${CURRENT_DOMAIN}...`);
+    async function buildMagnet(title) {
+        const infoHash = await getInfoHashFromFileList();
+        dbg('info_hash:', infoHash);
+        return `magnet:?xt=urn:btih:${infoHash}&tr=http://bt2.t-ru.org/ann?magnet&dn=${encodeURIComponent(title || '')}`;
+    }
 
-        const downloadTd = document.querySelector(`td.nw a[href*="dl.${CURRENT_DOMAIN}/download.php"]`);
-        if (!downloadTd) {
-            console.log('❌ TD с кнопкой скачивания не найден');
-            return;
+    // ---------- Вставка кнопки ----------
+    // Ищем место: следующий td рядом с кнопкой скачивания -> после таблицы -> после ссылки
+    function findAnchor(allowFloating) {
+        const link = findDownloadLink();
+        dbg('Ссылка скачивания:', link ? link.href : '(не найдена)');
+
+        if (link) {
+            const td = link.closest('td');
+            const next = td && td.nextElementSibling;
+            if (next && next.tagName === 'TD') return { mode: 'nextTd', el: next, link };
+
+            const table = link.closest('table');
+            if (table) return { mode: 'afterTable', el: table, link };
+
+            return { mode: 'afterLink', el: link, link };
         }
 
-        const parentTd = downloadTd.closest('td.nw');
-        if (!parentTd) {
-            console.log('❌ Родительский td не найден');
-            return;
-        }
+        if (allowFloating) return { mode: 'floating', el: document.body, link: null };
+        return null;
+    }
 
-        console.log('✅ Найден td с кнопкой скачивания');
+    function setStatusFactory(statusDiv) {
+        const colors = {
+            warn: ['#fff3cd', '#ffc107'],
+            info: ['#cce5ff', '#b8daff'],
+            ok: ['#d4edda', '#c3e6cb'],
+            err: ['#f8d7da', '#f5c6cb']
+        };
+        return function (text, kind) {
+            const c = colors[kind] || colors.info;
+            statusDiv.style.display = 'inline-block';
+            statusDiv.style.opacity = '1';
+            statusDiv.style.background = c[0];
+            statusDiv.style.borderColor = c[1];
+            statusDiv.style.color = kind === 'ok' ? 'green' : kind === 'err' ? 'red' : '#333';
+            statusDiv.textContent = text;
+        };
+    }
 
-        const nextTd = parentTd.nextElementSibling;
-        if (!nextTd || nextTd.tagName !== 'TD') {
-            console.log('❌ Следующий td не найден');
-            return;
-        }
-
-        console.log('✅ Найден следующий td с текстом');
+    let tries = 0;
+    function tryInsert(allowFloating) {
+        tries++;
+        dbg(`Попытка вставки #${tries} (floating=${allowFloating})`);
 
         if (document.getElementById('torrent-upload-link-container')) {
-            console.log('⚠️ Ссылка уже существует');
-            return;
+            dbg('Кнопка уже есть');
+            return true;
         }
 
-        const torrentId = getTorrentId();
-        const torrentTitle = getTorrentTitle();
-        const posterUrl = getPosterUrl();
-        const downloadUrl = getDownloadUrl();
+        const anchor = findAnchor(allowFloating);
+        if (!anchor) {
+            badgeSet('место для кнопки не найдено (клик — диагностика)', '#c0392b');
+            return false;
+        }
 
-        console.log('📋 Данные раздачи:');
-        console.log('  ID:', torrentId);
-        console.log('  Title:', torrentTitle || '(пусто)');
-        console.log('  Poster URL:', posterUrl || '(пусто)');
-        console.log('  Download URL:', downloadUrl || '(пусто)');
-
+        let torrentId = getTorrentId();
+        if (!torrentId && anchor.link) {
+            const m = anchor.link.href.match(/[?&]id=(\d+)/);
+            if (m) torrentId = m[1];
+        }
         if (!torrentId) {
             console.log('❌ Не удалось получить ID раздачи');
-            return;
+            badgeSet('нет ID раздачи', '#c0392b');
+            return false;
         }
 
-        nextTd.innerHTML = '';
+        const torrentTitle = getTorrentTitle();
+        const posterUrl = getPosterUrl();
+        const downloadUrl = anchor.link ? anchor.link.href : null;
+
+        dbg('Данные раздачи:', { mode: anchor.mode, torrentId, torrentTitle, posterUrl, downloadUrl });
 
         const linkContainer = document.createElement('div');
         linkContainer.id = 'torrent-upload-link-container';
-        linkContainer.style.cssText = `
-display: flex;
-align-items: center;
-justify-content: flex-start;
-gap: 10px;
-padding: 2px 0;
-flex-wrap: wrap;
-        `;
+        linkContainer.style.cssText =
+            'display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:2px 0;flex-wrap:wrap;';
 
         const uploadLink = document.createElement('a');
         uploadLink.id = 'torrent-upload-link';
         uploadLink.href = '#';
-        uploadLink.style.cssText = `
-            display: inline-block;
-            color: #0066cc;
-            font-size: 13px;
-            font-weight: 700;
-            text-decoration: underline;
-            cursor: pointer;
-            padding: 3px 10px;
-            transition: all 0.2s ease;
-            background: #f0f8ff;
-            border-radius: 3px;
-            border: 1px solid #b8d4f0;
-            white-space: nowrap;
-            line-height: 20px;
-        `;
         uploadLink.textContent = '📤 Отправить на сервер';
 
-        uploadLink.onmouseover = function() {
-            this.style.color = '#ff6b00';
-            this.style.background = '#fff0e6';
-            this.style.borderColor = '#ff6b00';
+        const styleNormal = () => {
+            uploadLink.style.cssText =
+                'display:inline-block;color:#0066cc;font-size:13px;font-weight:700;text-decoration:underline;' +
+                'cursor:pointer;padding:3px 10px;transition:all .2s ease;background:#f0f8ff;border-radius:3px;' +
+                'border:1px solid #b8d4f0;white-space:nowrap;line-height:20px;';
         };
-        uploadLink.onmouseout = function() {
-            this.style.color = '#0066cc';
-            this.style.background = '#f0f8ff';
-            this.style.borderColor = '#b8d4f0';
+        const styleHover = () => {
+            uploadLink.style.color = '#ff6b00';
+            uploadLink.style.background = '#fff0e6';
+            uploadLink.style.borderColor = '#ff6b00';
         };
+        const attachHover = () => {
+            uploadLink.onmouseover = styleHover;
+            uploadLink.onmouseout = styleNormal;
+        };
+        styleNormal();
+        attachHover();
 
         const statusDiv = document.createElement('div');
         statusDiv.id = 'torrent-upload-status-link';
-        statusDiv.style.cssText = `
-            font-size: 12px;
-            color: #333;
-            display: none;
-            padding: 2px 8px;
-            border-radius: 3px;
-            background: #f8f9fa;
-            border: 1px solid #ddd;
-            white-space: nowrap;
-            line-height: 20px;
-            transition: all 0.3s ease;
-        `;
+        statusDiv.style.cssText =
+            'font-size:12px;color:#333;display:none;padding:2px 8px;border-radius:3px;background:#f8f9fa;' +
+            'border:1px solid #ddd;line-height:20px;transition:all .3s ease;';
+        const setStatus = setStatusFactory(statusDiv);
 
         linkContainer.appendChild(uploadLink);
         linkContainer.appendChild(statusDiv);
-        nextTd.appendChild(linkContainer);
 
-        console.log('✅ Текст заменен на гиперссылку');
+        // Вставка в DOM
+        switch (anchor.mode) {
+            case 'nextTd':
+                anchor.el.innerHTML = '';
+                anchor.el.appendChild(linkContainer);
+                break;
+            case 'afterTable':
+                anchor.el.insertAdjacentElement('afterend', linkContainer);
+                break;
+            case 'afterLink':
+                anchor.el.parentNode.insertBefore(linkContainer, anchor.el.nextSibling);
+                break;
+            case 'floating':
+                linkContainer.style.cssText +=
+                    'position:fixed;top:8px;right:8px;z-index:2147483646;background:#fff;border:1px solid #ccc;' +
+                    'padding:6px;border-radius:4px;';
+                document.body.appendChild(linkContainer);
+                break;
+        }
 
-        // Обработчик клика
-        uploadLink.addEventListener('click', async function(e) {
+        console.log(`✅ Кнопка вставлена (режим: ${anchor.mode})`);
+        badgeSet(`кнопка вставлена (${anchor.mode})`, anchor.mode === 'floating' ? '#e67e22' : '#27ae60');
+
+        // ----- Клик -----
+        uploadLink.addEventListener('click', async function (e) {
             e.preventDefault();
-
-            const statusDiv = document.getElementById('torrent-upload-status-link');
-            statusDiv.style.display = 'inline-block';
-            statusDiv.innerHTML = '⏳ Скачивание...';
-            statusDiv.style.background = '#fff3cd';
-            statusDiv.style.borderColor = '#ffc107';
 
             uploadLink.textContent = '⏳ Загрузка...';
             uploadLink.style.cursor = 'wait';
             uploadLink.onmouseover = null;
             uploadLink.onmouseout = null;
+            setStatus('⏳ Скачивание...', 'warn');
+
+            const preparePoster = async () => {
+                if (!posterUrl) return posterUrl;
+                setStatus('⏳ Обработка постера...', 'info');
+                return await uploadPosterToLocal(posterUrl);
+            };
+
+            const sendMagnet = async () => {
+                setStatus('⏳ Получение magnet-ссылки...', 'warn');
+                const magnetLink = await buildMagnet(torrentTitle);
+                dbg('Magnet:', magnetLink);
+                const finalPoster = await preparePoster();
+                setStatus('⏳ Отправка magnet-ссылки...', 'info');
+                return await uploadMagnet(magnetLink, torrentTitle, finalPoster);
+            };
 
             try {
                 let result;
-                let usedMethod = '';
+                let usedMethod;
 
-                // ========== МЕТОД 1: Скачивание .torrent файла ==========
                 if (downloadUrl) {
                     try {
-                        console.log('📥 Метод 1: Попытка скачать .torrent файл...');
-                        statusDiv.innerHTML = '⏳ Скачивание торрента...';
-                        statusDiv.style.background = '#fff3cd';
-                        statusDiv.style.borderColor = '#ffc107';
-
+                        setStatus('⏳ Скачивание торрента...', 'warn');
                         const blob = await downloadTorrentGM(downloadUrl);
-                        console.log('✅ Торрент успешно скачан, размер:', blob.size);
-
-                        statusDiv.innerHTML = '⏳ Обработка постера...';
-                        statusDiv.style.background = '#cce5ff';
-                        statusDiv.style.borderColor = '#b8daff';
-
-                        let finalPosterUrl = posterUrl;
-                        if (posterUrl) {
-                            finalPosterUrl = await uploadPosterToLocal(posterUrl);
-                            if (finalPosterUrl === posterUrl) {
-                                console.log('ℹ️ Используется оригинальный постер с внешнего сервера');
-                            } else {
-                                console.log('✅ Постер загружен локально:', finalPosterUrl);
-                            }
-                        }
-
-                        statusDiv.innerHTML = '⏳ Отправка торрента...';
-                        statusDiv.style.background = '#cce5ff';
-                        statusDiv.style.borderColor = '#b8daff';
-
+                        const finalPoster = await preparePoster();
+                        setStatus('⏳ Отправка торрента...', 'info');
                         const torrentName = `[${CURRENT_DOMAIN}]id${torrentId}.torrent`;
-                        result = await uploadTorrent(blob, torrentName, torrentTitle, finalPosterUrl);
+                        result = await uploadTorrent(blob, torrentName, torrentTitle, finalPoster);
                         usedMethod = 'TORRENT';
-                        console.log('✅ Торрент успешно отправлен!', result);
-
                     } catch (torrentError) {
-                        console.warn('⚠️ Метод 1 (скачивание .torrent) не сработал:', torrentError.message);
-
-                        // ========== МЕТОД 2: Magnet через "Список файлов" ==========
-                        console.log('🔄 Метод 2: Пробуем через magnet (Список файлов)...');
-                        statusDiv.innerHTML = '⏳ Получение magnet-ссылки...';
-                        statusDiv.style.background = '#fff3cd';
-                        statusDiv.style.borderColor = '#ffc107';
-
+                        console.warn('⚠️ Метод 1 (.torrent) не сработал:', torrentError.message);
                         try {
-                            const infoHash = await getInfoHashFromFileList();
-                            console.log('✅ Info_hash получен:', infoHash);
-
-                            // Формируем magnet-ссылку
-                            const title = encodeURIComponent(torrentTitle || '');
-                            const magnetLink = `magnet:?xt=urn:btih:${infoHash}&tr=http://bt2.t-ru.org/ann?magnet&dn=${title}`;
-                            console.log('✅ Magnet-ссылка сформирована:', magnetLink);
-
-                            statusDiv.innerHTML = '⏳ Обработка постера...';
-                            statusDiv.style.background = '#cce5ff';
-                            statusDiv.style.borderColor = '#b8daff';
-
-                            let finalPosterUrl = posterUrl;
-                            if (posterUrl) {
-                                finalPosterUrl = await uploadPosterToLocal(posterUrl);
-                                if (finalPosterUrl === posterUrl) {
-                                    console.log('ℹ️ Используется оригинальный постер с внешнего сервера');
-                                } else {
-                                    console.log('✅ Постер загружен локально:', finalPosterUrl);
-                                }
-                            }
-
-                            statusDiv.innerHTML = '⏳ Отправка magnet-ссылки...';
-                            statusDiv.style.background = '#cce5ff';
-                            statusDiv.style.borderColor = '#b8daff';
-
-                            result = await uploadMagnet(magnetLink, torrentTitle, finalPosterUrl);
+                            result = await sendMagnet();
                             usedMethod = 'MAGNET';
-                            console.log('✅ Magnet-ссылка успешно отправлена!', result);
-
                         } catch (magnetError) {
-                            console.error('❌ Метод 2 (magnet) тоже не сработал:', magnetError.message);
-                            throw new Error('Не удалось отправить раздачу. Попробуйте обновить страницу.');
+                            console.error('❌ Метод 2 (magnet) не сработал:', magnetError.message);
+                            throw new Error(`Не удалось отправить. .torrent: ${torrentError.message}; magnet: ${magnetError.message}`);
                         }
                     }
                 } else {
-                    // Если нет ссылки на скачивание, сразу пробуем magnet
-                    console.log('ℹ️ Ссылка на скачивание отсутствует, пробуем magnet...');
-                    const infoHash = await getInfoHashFromFileList();
-                    console.log('✅ Info_hash получен:', infoHash);
-
-                    const title = encodeURIComponent(torrentTitle || '');
-                    const magnetLink = `magnet:?xt=urn:btih:${infoHash}&tr=http://bt2.t-ru.org/ann?magnet&dn=${title}`;
-                    console.log('✅ Magnet-ссылка сформирована:', magnetLink);
-
-                    statusDiv.innerHTML = '⏳ Обработка постера...';
-                    statusDiv.style.background = '#cce5ff';
-                    statusDiv.style.borderColor = '#b8daff';
-
-                    let finalPosterUrl = posterUrl;
-                    if (posterUrl) {
-                        finalPosterUrl = await uploadPosterToLocal(posterUrl);
-                        if (finalPosterUrl === posterUrl) {
-                            console.log('ℹ️ Используется оригинальный постер с внешнего сервера');
-                        } else {
-                            console.log('✅ Постер загружен локально:', finalPosterUrl);
-                        }
-                    }
-
-                    statusDiv.innerHTML = '⏳ Отправка magnet-ссылки...';
-                    statusDiv.style.background = '#cce5ff';
-                    statusDiv.style.borderColor = '#b8daff';
-
-                    result = await uploadMagnet(magnetLink, torrentTitle, finalPosterUrl);
+                    result = await sendMagnet();
                     usedMethod = 'MAGNET';
-                    console.log('✅ Magnet-ссылка успешно отправлена!', result);
                 }
 
-                // Успешное завершение
-                statusDiv.innerHTML = `✅ Отправлен! (${usedMethod})`;
-                statusDiv.style.background = '#d4edda';
-                statusDiv.style.borderColor = '#c3e6cb';
-                statusDiv.style.color = 'green';
-                console.log(`✅ Раздача успешно отправлена (метод: ${usedMethod})!`, result);
-
+                console.log(`✅ Отправлено (${usedMethod})`, result);
+                setStatus(`✅ Отправлен! (${usedMethod})`, 'ok');
             } catch (error) {
                 console.error('❌ Ошибка:', error);
-                statusDiv.innerHTML = '❌ ' + error.message;
-                statusDiv.style.background = '#f8d7da';
-                statusDiv.style.borderColor = '#f5c6cb';
-                statusDiv.style.color = 'red';
+                setStatus('❌ ' + error.message, 'err');
                 statusDiv.title = error.message || 'Неизвестная ошибка';
             } finally {
                 uploadLink.textContent = '📤 Отправить на сервер';
-                uploadLink.style.cursor = 'pointer';
-                uploadLink.onmouseover = function() {
-                    this.style.color = '#ff6b00';
-                    this.style.background = '#fff0e6';
-                    this.style.borderColor = '#ff6b00';
-                };
-                uploadLink.onmouseout = function() {
-                    this.style.color = '#0066cc';
-                    this.style.background = '#f0f8ff';
-                    this.style.borderColor = '#b8d4f0';
-                };
-
+                styleNormal();
+                attachHover();
                 setTimeout(() => {
                     statusDiv.style.opacity = '0';
                     setTimeout(() => {
                         statusDiv.style.display = 'none';
                         statusDiv.style.opacity = '1';
                     }, 300);
-                }, 3000);
+                }, 6000);
             }
         });
+
+        return true;
     }
 
-    // Инициализация
+    // ---------- Инициализация ----------
     function init() {
-        console.log(`🚀 Инициализация скрипта для ${CURRENT_DOMAIN} (v2.51)...`);
-        console.log('📋 Стратегия: сначала .torrent, при ошибке - magnet через "Список файлов"');
-        setTimeout(replaceTextWithLink, 1500);
-        setTimeout(replaceTextWithLink, 3000);
+        badgeSet('скрипт запущен, ищу место...', '#2980b9');
+        diagnose();
+
+        setTimeout(() => tryInsert(false), 300);
+        setTimeout(() => tryInsert(false), 1500);
+        // Если штатное место так и не нашли — плавающая кнопка в углу
+        setTimeout(() => {
+            if (!tryInsert(true)) diagnose();
+        }, 3500);
+
+        // Если сайт перерисовал блок и кнопка пропала (с троттлингом)
+        let scheduled = false;
+        const observer = new MutationObserver(() => {
+            if (scheduled || document.getElementById('torrent-upload-link-container')) return;
+            if (tries < 3) return; // пока идут стартовые попытки
+            scheduled = true;
+            setTimeout(() => {
+                scheduled = false;
+                if (!document.getElementById('torrent-upload-link-container')) tryInsert(true);
+            }, 500);
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
     }
 
     if (document.readyState === 'loading') {
@@ -760,13 +579,4 @@ flex-wrap: wrap;
     } else {
         init();
     }
-
-    const observer = new MutationObserver(function(mutations) {
-        if (!document.getElementById('torrent-upload-link-container')) {
-            console.log('🔄 Ссылка не найдена, пробуем добавить...');
-            replaceTextWithLink();
-        }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-
 })();
